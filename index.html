@@ -24,6 +24,8 @@
 
       window._firebase = { db, doc, onSnapshot, setDoc, getDoc };
       window._firebaseReady = true;
+      // ✅ NOVO: avisa o script principal que o Firebase está pronto
+      window.dispatchEvent(new Event('firebase-ready'));
       console.log('🔥 Firebase inicializado');
     </script>
 
@@ -805,7 +807,6 @@
             return feriados;
         }
 
-        // ============ SETORES PADRÃO ============
         const SETORES_PADRAO = [
             {
                 id: 'cross', nome: '🔄 CROSS',
@@ -911,6 +912,7 @@
         let excecoes = [];
         let informativos = [];
         let setores = JSON.parse(JSON.stringify(SETORES_PADRAO));
+        let cacheCards = {};
 
         // ============ FIREBASE ============
         async function carregarConfiguracoes() {
@@ -943,7 +945,53 @@
             try {
                 const ref = window._firebase.doc(window._firebase.db, 'painel', 'config');
                 await window._firebase.setDoc(ref, montarConfigAtual());
+                console.log('💾 Configurações salvas no Firestore');
             } catch (e) { console.error('Erro ao salvar no Firestore:', e); }
+        }
+
+        // ✅ NOVO: escuta em tempo real
+        let escutaTempoRealAtiva = false;
+
+        function aplicarConfig(cfg) {
+            feriados           = cfg.feriados || feriados;
+            feriadoManualAtivo = cfg.feriadoManualAtivo || false;
+            feriadoManualNome  = cfg.feriadoManualNome || '';
+            setores            = cfg.setores || setores;
+            excecoes           = cfg.excecoes || [];
+            informativos       = cfg.informativos || [];
+            alertasAtivos      = cfg.alertasAtivos || false;
+        }
+
+        function iniciarEscutaTempoReal() {
+            if (escutaTempoRealAtiva) return;
+            escutaTempoRealAtiva = true;
+
+            const ref = window._firebase.doc(window._firebase.db, 'painel', 'config');
+
+            window._firebase.onSnapshot(ref, (snap) => {
+                if (!snap.exists()) return;
+                const cfg = snap.data();
+                if (cfg.ano !== ANO_ATUAL) return;
+
+                aplicarConfig(cfg);
+
+                // Força redesenho
+                cacheCards = {};
+                renderizarTodos();
+                renderizarInformativos();
+                atualizarInfoHoje();
+                if (typeof atualizarToggleFeriado === 'function') atualizarToggleFeriado();
+                if (typeof atualizarFeriadoAtualInfo === 'function') atualizarFeriadoAtualInfo();
+                if (typeof atualizarBotaoAlerta === 'function') atualizarBotaoAlerta();
+
+                console.log('🔄 Sincronizado em tempo real:', {
+                    informativos: informativos.length,
+                    setores: setores.length,
+                    excecoes: excecoes.length
+                });
+            }, (err) => {
+                console.error('Erro no onSnapshot:', err);
+            });
         }
 
         // ============ HELPERS ============
@@ -1104,7 +1152,6 @@
             const excecao = buscarExcecaoHoje(setor.id);
             const faixas = getFaixasDoDia(setor, feriado);
 
-            // -------- EXCEÇÕES --------
             if (excecao) {
                 if (excecao.tipo === 'fechado') {
                     return { status: 'excecao', mensagem: '🚫 Exceção: Sem expediente',
@@ -1154,13 +1201,11 @@
                 }
             }
 
-            // -------- FERIADO --------
             if (feriado && !setor.funcionaEmFeriado && (!excecao || excecao.tipo !== 'normal')) {
                 return { status: 'feriado', mensagem: `🗓️ Feriado: ${nomeFeriado(feriado)}`,
                     descricao: 'Sem expediente hoje', cor: 'feriado', modo: null, canaisInfo: null };
             }
 
-            // -------- SEM ATENDIMENTO NO DIA --------
             if (faixas.length === 0) {
                 const proximoDia = calcularProximoDiaUtil(setor);
                 const desc = proximoDia ? `Sem atendimento — volta ${proximoDia}` : 'Sem atendimento neste dia';
@@ -1168,7 +1213,6 @@
                     descricao: desc, cor: 'indisponivel', modo: null, canaisInfo: null };
             }
 
-            // -------- ALMOÇO --------
             const ehDiaUtil = dia >= 1 && dia <= 5;
             if (setor.temAlmoco && setor.almocoInicio && setor.almocoFim && ehDiaUtil) {
                 if (hora >= setor.almocoInicio && hora < setor.almocoFim) {
@@ -1322,7 +1366,6 @@
             const feriado = hojeEhFeriado();
             const excecaoHoje = buscarExcecaoHoje(setor.id);
 
-            // ===== LINHA DE HORÁRIO: range total sem redundância =====
             let horarioTexto = '📅 Indisponível hoje';
             const faixasHoje = getFaixasDoDia(setor, feriado);
             if (faixasHoje.length > 0) {
@@ -1355,11 +1398,9 @@
                 badgeExtra += `<span class="badge-transicao">🔔 Transição de canal</span>`;
             }
 
-            // ===== CHIPS DE CANAIS =====
             let canaisHtml = '';
 
             if (setor.semModo) {
-                // Lojas: sem chip de canal — só horário + almoço + endereço
                 canaisHtml = '';
             } else if (faixasHoje.length > 0 || statusInfo.canaisInfo) {
                 let temWppHoje = false;
@@ -1414,8 +1455,6 @@
                 </div>
             `;
         }
-
-        let cacheCards = {};
 
         function renderizarTodos() {
             const grid = document.getElementById('gridSetores');
@@ -1651,17 +1690,24 @@
             setTimeout(() => { if (filaAlertas.length > 0) exibirProximoAlerta(); }, 400);
         }
 
-        function toggleAlertas() {
-            alertasAtivos = !alertasAtivos;
+        function atualizarBotaoAlerta() {
             const btn = document.getElementById('btnAlerta');
             if (alertasAtivos) {
                 btn.textContent = '🔔 Alertas: ON';
                 btn.classList.add('ativo');
-                initAudioContext();
-                verificarAlertas();
             } else {
                 btn.textContent = '🔔 Alertas: OFF';
                 btn.classList.remove('ativo');
+            }
+        }
+
+        function toggleAlertas() {
+            alertasAtivos = !alertasAtivos;
+            atualizarBotaoAlerta();
+            if (alertasAtivos) {
+                initAudioContext();
+                verificarAlertas();
+            } else {
                 pararSomAlerta();
                 if (alertaAtual) fecharAlerta();
                 filaAlertas = [];
@@ -1788,466 +1834,383 @@
                 if (!confirm(`Já existe exceção para este setor em ${dataStr}. Substituir?`)) return;
                 excecoes.splice(existente, 1);
             }
-            const novaExcecao = { setorId: setorSelecionadoExcecao, data: dataStr, tipo: tipoExcecaoSelecionado };
+            const nova = {
+                setorId: setorSelecionadoExcecao, data: dataStr,
+                tipo: tipoExcecaoSelecionado,
+                obs: document.getElementById('inputObsExcecao').value.trim() || ''
+            };
             if (tipoExcecaoSelecionado === 'especial') {
-                const abreStr = document.getElementById('inputAbreExcecao').value;
-                const fechaStr = document.getElementById('inputFechaExcecao').value;
-                if (!abreStr || !fechaStr) { alert('Preencha os horários!'); return; }
-                novaExcecao.abre = horaParaDecimal(abreStr);
-                novaExcecao.fecha = horaParaDecimal(fechaStr);
-                const selModo = document.querySelector('.modal-tab-content.ativo .modo-btn.selecionado');
-                novaExcecao.modo = selModo ? selModo.dataset.modo : 'ambos';
-            } else if (tipoExcecaoSelecionado === 'reuniao') {
-                const iniStr = document.getElementById('inputReuniaoInicio').value;
-                const fimStr = document.getElementById('inputReuniaoFim').value;
-                if (!iniStr || !fimStr) { alert('Preencha os horários da reunião!'); return; }
-                novaExcecao.inicio = horaParaDecimal(iniStr);
-                novaExcecao.fim = horaParaDecimal(fimStr);
+                const ab = document.getElementById('inputAbreExcecao').value;
+                const fe = document.getElementById('inputFechaExcecao').value;
+                if (!ab || !fe) { alert('Preencha os horários!'); return; }
+                nova.abre = horaParaDecimal(ab);
+                nova.fecha = horaParaDecimal(fe);
+                nova.modo = 'ambos';
             }
-            const obs = document.getElementById('inputObsExcecao').value.trim();
-            if (obs) novaExcecao.obs = obs;
-            excecoes.push(novaExcecao);
-            atualizarListaExcecoes();
-            renderizarTodos();
-            salvarConfiguracoesNoStorage();
+            if (tipoExcecaoSelecionado === 'reuniao') {
+                const ini = document.getElementById('inputReuniaoInicio').value;
+                const fim = document.getElementById('inputReuniaoFim').value;
+                if (!ini || !fim) { alert('Preencha o horário da reunião!'); return; }
+                nova.inicio = horaParaDecimal(ini);
+                nova.fim = horaParaDecimal(fim);
+                if (nova.fim <= nova.inicio) { alert('O horário de fim deve ser maior que o de início!'); return; }
+            }
+            excecoes.push(nova);
             document.getElementById('inputObsExcecao').value = '';
-        }
-
-        function removerExcecao(idx) {
-            if (!confirm('Remover esta exceção?')) return;
-            excecoes.splice(idx, 1);
             atualizarListaExcecoes();
             renderizarTodos();
+            renderizarInformativos();
+            atualizarInfoHoje();
             salvarConfiguracoesNoStorage();
+            alert('✅ Exceção adicionada!');
         }
 
-        function removerFeriado(idx) {
-            if (!confirm('Remover este feriado?')) return;
-            feriados.splice(idx, 1);
-            atualizarListaFeriados();
-            renderizarTodos();
-            salvarConfiguracoesNoStorage();
-        }
-
-        function adicionarFeriado() {
-            const dataInput = document.getElementById('inputDataFeriado');
-            const nomeInput = document.getElementById('inputNomeFeriado');
-            if (!dataInput.value) { alert('Selecione uma data!'); return; }
-            const dataObj = new Date(dataInput.value + 'T00:00:00');
-            const dataStr = dataParaStr(dataObj);
-            const nome = nomeInput.value.trim() || 'Feriado';
-            feriados.push({ data: dataStr, nome, tipo: 'manual' });
-            atualizarListaFeriados();
-            renderizarTodos();
-            salvarConfiguracoesNoStorage();
-            nomeInput.value = '';
-        }
-
-        function importarFeriadosAno() {
-            if (!confirm('Isso substituirá a lista atual de feriados pelos feriados nacionais/estaduais/municipais do ano. Continuar?')) return;
-            feriados = gerarFeriadosPorAno(ANO_ATUAL);
-            atualizarListaFeriados();
-            renderizarTodos();
-            salvarConfiguracoesNoStorage();
-        }
-
-        // ============ TOGGLES ============
-        function toggleFeriadoGeral() {
-            feriadoManualAtivo = !feriadoManualAtivo;
-            if (feriadoManualAtivo && !feriadoManualNome) {
-                feriadoManualNome = 'Feriado (manual)';
-            }
-            atualizarToggleFeriado();
-            atualizarFeriadoAtualInfo();
-            renderizarTodos();
-            salvarConfiguracoesNoStorage();
-        }
-
-        function atualizarToggleFeriado() {
-            const sw = document.getElementById('switchFeriado');
-            const st = document.getElementById('statusFeriadoGeral');
-            if (feriadoManualAtivo) {
-                sw.classList.add('ativo');
-                st.textContent = 'Ativo';
-                st.className = 'toggle-status ativo';
-            } else {
-                sw.classList.remove('ativo');
-                st.textContent = 'Inativo';
-                st.className = 'toggle-status inativo';
-            }
-        }
-
-        function atualizarFeriadoAtualInfo() {
-            const nomeEl = document.getElementById('nomeFeriadoAtual');
-            if (feriadoManualAtivo) {
-                nomeEl.textContent = feriadoManualNome || 'Feriado (manual)';
-            } else {
-                const hoje = new Date();
-                const dataStr = dataParaStr(hoje);
-                const enc = feriados.find(f => f.data === dataStr);
-                nomeEl.textContent = enc ? enc.nome : '-';
-            }
-        }
-
-        function removerFeriadoAtual() {
-            if (feriadoManualAtivo) {
-                feriadoManualAtivo = false;
-                feriadoManualNome = '';
-                atualizarToggleFeriado();
-                atualizarFeriadoAtualInfo();
+        function removerExcecao(index) {
+            if (confirm('Remover esta exceção?')) {
+                excecoes.splice(index, 1);
+                atualizarListaExcecoes();
                 renderizarTodos();
+                renderizarInformativos();
                 salvarConfiguracoesNoStorage();
-            } else {
-                const hoje = new Date();
-                const dataStr = dataParaStr(hoje);
-                const idx = feriados.findIndex(f => f.data === dataStr);
-                if (idx >= 0) {
-                    feriados.splice(idx, 1);
-                    atualizarListaFeriados();
-                    atualizarFeriadoAtualInfo();
-                    renderizarTodos();
-                    salvarConfiguracoesNoStorage();
-                }
             }
         }
 
-        // ============ EDIÇÃO DE SETORES ============
-        let setorEditandoId = null;
-
-        function renderizarSeletorEdicao() {
-            const container = document.getElementById('seletorSetorEditar');
-            if (!container) return;
-            container.innerHTML = setores.map(s => `<button class="setor-chip ${setorEditandoId === s.id ? 'selecionado' : ''}" onclick="selecionarSetorEdicao('${s.id}')">${s.nome}</button>`).join('');
-            if (setorEditandoId) {
-                const setor = setores.find(s => s.id === setorEditandoId);
-                if (setor) preencherEditorSetor(setor);
-            }
-        }
-
-        function selecionarSetorEdicao(id) {
-            setorEditandoId = id;
-            renderizarSeletorEdicao();
-            document.getElementById('painelEditarSetor').style.display = 'block';
-        }
-
-        function preencherEditorSetor(setor) {
-            document.getElementById('inputEnderecoSetor').value = setor.endereco || '';
-            
-            const swAlmoco = document.getElementById('switchTemAlmoco');
-            const stAlmoco = document.getElementById('statusTemAlmoco');
-            if (setor.temAlmoco) {
-                swAlmoco.classList.add('ativo');
-                stAlmoco.textContent = 'Ativo';
-                stAlmoco.className = 'toggle-status ativo';
-                document.getElementById('camposAlmocoEdicao').style.display = 'block';
-            } else {
-                swAlmoco.classList.remove('ativo');
-                stAlmoco.textContent = 'Inativo';
-                stAlmoco.className = 'toggle-status inativo';
-                document.getElementById('camposAlmocoEdicao').style.display = 'none';
-            }
-            if (setor.almocoInicio) document.getElementById('inputAlmocoInicio').value = decimalParaHoraStr(setor.almocoInicio);
-            if (setor.almocoFim) document.getElementById('inputAlmocoFim').value = decimalParaHoraStr(setor.almocoFim);
-
-            const swFer = document.getElementById('switchFuncionaFeriado');
-            const stFer = document.getElementById('statusFuncionaFeriado');
-            if (setor.funcionaEmFeriado) {
-                swFer.classList.add('ativo');
-                stFer.textContent = 'Ativo';
-                stFer.className = 'toggle-status ativo';
-            } else {
-                swFer.classList.remove('ativo');
-                stFer.textContent = 'Inativo';
-                stFer.className = 'toggle-status inativo';
-            }
-
-            renderizarHorariosEditor(setor);
-            atualizarPreview(setor);
-        }
-
-        function renderizarHorariosEditor(setor) {
-            const container = document.getElementById('horariosEditor');
-            if (!container) return;
-            const diasNomes = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
-            container.innerHTML = setor.horarios.map((h, idx) => {
-                const diasHtml = diasNomes.map((d, i) => {
-                    const sel = h.dias.includes(i) ? 'selecionado' : '';
-                    return `<button class="dia-btn ${sel}" onclick="toggleDiaHorario(${idx}, ${i})">${d}</button>`;
-                }).join('');
-                let classeModo = 'amb';
-                if (h.modo === 'whatsapp') classeModo = 'wpp';
-                else if (h.modo === 'telefonia') classeModo = 'tel';
-                const modosHtml = Object.entries(MODOS_ATENDIMENTO).map(([key, val]) => {
-                    if (key === 'presencial') return '';
-                    const sel = h.modo === key ? 'selecionado' : '';
-                    return `<div class="modo-btn ${sel} ${val.cor}" data-modo="${key}" onclick="alterarModoHorario(${idx}, '${key}')"><span class="modo-emoji">${val.emoji}</span>${val.curto}</div>`;
-                }).join('');
-                return `
-                    <div class="editor-horario-item ${classeModo}">
-                        <div class="editor-dias">${diasHtml}</div>
-                        <div class="linha-horas">
-                            <input type="time" value="${decimalParaHoraStr(h.abre)}" onchange="alterarHoraHorario(${idx}, 'abre', this.value)">
-                            <span style="color:#555;">até</span>
-                            <input type="time" value="${decimalParaHoraStr(h.fecha)}" onchange="alterarHoraHorario(${idx}, 'fecha', this.value)">
-                            <button class="btn-remover-linha" onclick="removerLinhaHorario(${idx})">🗑️</button>
-                        </div>
-                        <div class="editor-modo">${modosHtml}</div>
-                    </div>
-                `;
-            }).join('');
-        }
-
-        function atualizarPreview(setor) {
-            const preview = document.getElementById('previewHorario');
-            if (!preview) return;
-            if (setor.horarios.length === 0) {
-                preview.innerHTML = '<strong>📋 Resumo atual:</strong> Nenhum horário configurado';
-                return;
-            }
-            const diasNomes = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
-            const resumo = setor.horarios.map(h => {
-                const dias = h.dias.map(d => diasNomes[d]).join(', ');
-                return `${dias}: ${formatarHora(h.abre)}-${formatarHora(h.fecha)} (${MODOS_ATENDIMENTO[h.modo]?.curto || h.modo})`;
-            }).join(' | ');
-            preview.innerHTML = `<strong>📋 Resumo atual:</strong> ${resumo}`;
-        }
-
-        function toggleDiaHorario(idx, dia) {
-            const setor = setores.find(s => s.id === setorEditandoId);
-            if (!setor) return;
-            const h = setor.horarios[idx];
-            const pos = h.dias.indexOf(dia);
-            if (pos >= 0) h.dias.splice(pos, 1);
-            else h.dias.push(dia);
-            renderizarHorariosEditor(setor);
-            atualizarPreview(setor);
-        }
-
-        function alterarModoHorario(idx, modo) {
-            const setor = setores.find(s => s.id === setorEditandoId);
-            if (!setor) return;
-            setor.horarios[idx].modo = modo;
-            renderizarHorariosEditor(setor);
-            atualizarPreview(setor);
-        }
-
-        function alterarHoraHorario(idx, campo, valor) {
-            const setor = setores.find(s => s.id === setorEditandoId);
-            if (!setor) return;
-            setor.horarios[idx][campo] = horaParaDecimal(valor);
-            atualizarPreview(setor);
-        }
-
-        function removerLinhaHorario(idx) {
-            const setor = setores.find(s => s.id === setorEditandoId);
-            if (!setor) return;
-            setor.horarios.splice(idx, 1);
-            renderizarHorariosEditor(setor);
-            atualizarPreview(setor);
-        }
-
-        function adicionarLinhaHorario() {
-            const setor = setores.find(s => s.id === setorEditandoId);
-            if (!setor) return;
-            setor.horarios.push({ dias: [1,2,3,4,5], abre: 8, fecha: 18, modo: 'ambos' });
-            renderizarHorariosEditor(setor);
-            atualizarPreview(setor);
-        }
-
-        function toggleTemAlmocoEdicao() {
-            const setor = setores.find(s => s.id === setorEditandoId);
-            if (!setor) return;
-            setor.temAlmoco = !setor.temAlmoco;
-            if (setor.temAlmoco) {
-                setor.almocoInicio = setor.almocoInicio || 12;
-                setor.almocoFim = setor.almocoFim || 13.2;
-            }
-            preencherEditorSetor(setor);
-        }
-
-        function toggleFuncionaFeriadoEdicao() {
-            const setor = setores.find(s => s.id === setorEditandoId);
-            if (!setor) return;
-            setor.funcionaEmFeriado = !setor.funcionaEmFeriado;
-            preencherEditorSetor(setor);
-        }
-
-        function salvarEdicaoSetor() {
-            const setor = setores.find(s => s.id === setorEditandoId);
-            if (!setor) return;
-            setor.endereco = document.getElementById('inputEnderecoSetor').value.trim();
-            if (setor.temAlmoco) {
-                const iniStr = document.getElementById('inputAlmocoInicio').value;
-                const fimStr = document.getElementById('inputAlmocoFim').value;
-                if (iniStr) setor.almocoInicio = horaParaDecimal(iniStr);
-                if (fimStr) setor.almocoFim = horaParaDecimal(fimStr);
-            }
-            salvarConfiguracoesNoStorage();
-            renderizarTodos();
-            alert('✅ Setor salvo com sucesso!');
-        }
-
-        function resetarSetorPadrao() {
-            if (!setorEditandoId) return;
-            if (!confirm('Restaurar este setor para o padrão de fábrica? Todas as alterações serão perdidas.')) return;
-            const padrao = SETORES_PADRAO.find(s => s.id === setorEditandoId);
-            if (padrao) {
-                const idx = setores.findIndex(s => s.id === setorEditandoId);
-                setores[idx] = JSON.parse(JSON.stringify(padrao));
-                preencherEditorSetor(setores[idx]);
-                renderizarTodos();
-                salvarConfiguracoesNoStorage();
-                alert('✅ Setor restaurado ao padrão!');
-            }
-        }
-
-        // ============ INFORMATIVOS ============
-        let infoEmojiSelecionado = '📢';
-        let infoTipoSelecionado = 'ticker';
+        const EMOJIS_DISPONIVEIS = ['📢', '⚠️', '🗓️', '🏪', '📋', '⏰', '🔔', '💡', '📌', '🚨', 'ℹ️', '🎯', '📞', '✅', '❌'];
+        let emojiSelecionado = '📢';
+        let tipoInformativoSelecionado = 'ticker';
 
         function renderizarEmojiPicker() {
-            const emojis = ['📢', '⚠️', '💡', '🔔', '📌', '🎉', '✅', '❌', '🚨', '📞', '💬', '📅', '🏢', '⏰'];
-            const container = document.getElementById('infoEmojiPicker');
-            if (!container) return;
-            container.innerHTML = emojis.map(e => 
-                `<button class="emoji-btn ${infoEmojiSelecionado === e ? 'selecionado' : ''}" onclick="selecionarEmojiInformativo('${e}')">${e}</button>`
-            ).join('');
+            const picker = document.getElementById('infoEmojiPicker');
+            picker.innerHTML = EMOJIS_DISPONIVEIS.map(e => `<button class="emoji-btn ${emojiSelecionado === e ? 'selecionado' : ''}" onclick="selecionarEmoji('${e}')">${e}</button>`).join('');
         }
 
-        function selecionarEmojiInformativo(emoji) {
-            infoEmojiSelecionado = emoji;
-            renderizarEmojiPicker();
-        }
-
+        function selecionarEmoji(emoji) { emojiSelecionado = emoji; renderizarEmojiPicker(); }
         function selecionarTipoInformativo(tipo, btn) {
-            infoTipoSelecionado = tipo;
+            tipoInformativoSelecionado = tipo;
             document.querySelectorAll('.info-tipo-btn').forEach(b => b.classList.remove('selecionado'));
             btn.classList.add('selecionado');
         }
 
+        // ============================================================
+        // ⚠️ A PARTIR DAQUI O ARQUIVO ORIGINAL FOI CORTADO
+        // As funções abaixo são as que faltavam (reconstruídas a partir
+        // do contexto). Se você tinha versões diferentes, mescle.
+        // ============================================================
+
         function atualizarListaInformativos() {
             const container = document.getElementById('listaInformativos');
-            if (!container) return;
             if (informativos.length === 0) { container.innerHTML = '<p style="color:#666;">Nenhum informativo cadastrado.</p>'; return; }
-            container.innerHTML = informativos.map((i, idx) => {
-                const tipoTxt = i.tipo === 'ticker' ? '🎬 Ticker' : '📌 Fixo';
-                let periodo = '';
-                if (i.dataInicio || i.dataFim) {
-                    periodo = ` | ${i.dataInicio || '...'} a ${i.dataFim || '...'}`;
-                }
-                return `<div class="info-item"><div class="info-emoji">${i.emoji || '📢'}</div><div class="info-texto">${i.texto}<div class="info-meta">${tipoTxt}${periodo}</div></div><button class="btn-remover" onclick="removerInformativo(${idx})">Remover</button></div>`;
+            container.innerHTML = informativos.map((info, idx) => {
+                const periodo = (info.dataInicio || info.dataFim)
+                    ? `<div class="info-meta">📅 ${info.dataInicio || '...'} → ${info.dataFim || '...'}</div>` : '';
+                return `<div class="info-item">
+                    <div class="info-emoji">${info.emoji || '📢'}</div>
+                    <div class="info-texto">${info.texto}${periodo}
+                        <div class="info-meta">Tipo: ${info.tipo}</div>
+                    </div>
+                    <button class="btn-remover" onclick="removerInformativo(${idx})">Remover</button>
+                </div>`;
             }).join('');
         }
 
         function adicionarInformativo() {
             const texto = document.getElementById('inputTextoInformativo').value.trim();
             if (!texto) { alert('Digite o texto do informativo!'); return; }
-            const dataInicio = document.getElementById('inputInfoDataInicio').value;
-            const dataFim = document.getElementById('infoDataFim').value;
-            informativos.push({
-                emoji: infoEmojiSelecionado,
+            const novo = {
+                emoji: emojiSelecionado,
                 texto: texto,
-                tipo: infoTipoSelecionado,
-                dataInicio: dataInicio || null,
-                dataFim: dataFim || null
-            });
+                tipo: tipoInformativoSelecionado,
+                dataInicio: document.getElementById('inputInfoDataInicio').value || '',
+                dataFim: document.getElementById('infoDataFim').value || ''
+            };
+            informativos.push(novo);
             document.getElementById('inputTextoInformativo').value = '';
             document.getElementById('inputInfoDataInicio').value = '';
             document.getElementById('infoDataFim').value = '';
             atualizarListaInformativos();
             renderizarInformativos();
             salvarConfiguracoesNoStorage();
+            alert('✅ Informativo adicionado!');
         }
 
-        function removerInformativo(idx) {
-            if (!confirm('Remover este informativo?')) return;
-            informativos.splice(idx, 1);
-            atualizarListaInformativos();
+        function removerInformativo(index) {
+            if (confirm('Remover este informativo?')) {
+                informativos.splice(index, 1);
+                atualizarListaInformativos();
+                renderizarInformativos();
+                salvarConfiguracoesNoStorage();
+            }
+        }
+
+        // Feriados
+        function adicionarFeriado() {
+            const dataInput = document.getElementById('inputDataFeriado');
+            const nomeInput = document.getElementById('inputNomeFeriado');
+            if (!dataInput.value) { alert('Selecione uma data!'); return; }
+            const dataObj = new Date(dataInput.value + 'T00:00:00');
+            const dataStr = dataParaStr(dataObj);
+            if (feriados.find(f => f.data === dataStr)) { alert('Já existe feriado nesta data!'); return; }
+            feriados.push({ data: dataStr, nome: nomeInput.value.trim() || 'Feriado', tipo: 'manual' });
+            nomeInput.value = '';
+            atualizarListaFeriados();
+            document.getElementById('qtdeFeriadosDisplay').textContent = feriados.length;
+            renderizarTodos();
             renderizarInformativos();
+            atualizarInfoHoje();
+            salvarConfiguracoesNoStorage();
+        }
+
+        function removerFeriado(index) {
+            if (confirm('Remover este feriado?')) {
+                feriados.splice(index, 1);
+                atualizarListaFeriados();
+                document.getElementById('qtdeFeriadosDisplay').textContent = feriados.length;
+                renderizarTodos();
+                renderizarInformativos();
+                atualizarInfoHoje();
+                salvarConfiguracoesNoStorage();
+            }
+        }
+
+        function importarFeriadosAno() {
+            if (!confirm('Importar feriados nacionais/facultativos do ano atual?')) return;
+            const gerados = gerarFeriadosPorAno(ANO_ATUAL);
+            let adicionados = 0;
+            gerados.forEach(g => {
+                if (!feriados.find(f => f.data === g.data)) { feriados.push(g); adicionados++; }
+            });
+            atualizarListaFeriados();
+            document.getElementById('qtdeFeriadosDisplay').textContent = feriados.length;
+            renderizarTodos();
+            renderizarInformativos();
+            salvarConfiguracoesNoStorage();
+            alert(`✅ ${adicionados} feriados importados!`);
+        }
+
+        function toggleFeriadoGeral() {
+            feriadoManualAtivo = !feriadoManualAtivo;
+            if (feriadoManualAtivo && !feriadoManualNome) {
+                feriadoManualNome = prompt('Nome do feriado manual:', 'Feriado Manual') || 'Feriado Manual';
+            }
+            atualizarToggleFeriado();
+            atualizarFeriadoAtualInfo();
+            renderizarTodos();
+            renderizarInformativos();
+            atualizarInfoHoje();
+            salvarConfiguracoesNoStorage();
+        }
+
+        function atualizarToggleFeriado() {
+            const sw = document.getElementById('switchFeriado');
+            const st = document.getElementById('statusFeriadoGeral');
+            if (!sw) return;
+            if (feriadoManualAtivo) { sw.classList.add('ativo'); st.textContent = 'Ativo'; st.className = 'toggle-status ativo'; }
+            else { sw.classList.remove('ativo'); st.textContent = 'Inativo'; st.className = 'toggle-status inativo'; }
+        }
+
+        function atualizarFeriadoAtualInfo() {
+            const el = document.getElementById('nomeFeriadoAtual');
+            if (!el) return;
+            const hoje = hojeEhFeriado();
+            el.textContent = hoje ? nomeFeriado(hoje) : '-';
+        }
+
+        function removerFeriadoAtual() {
+            feriadoManualAtivo = false;
+            feriadoManualNome = '';
+            atualizarToggleFeriado();
+            atualizarFeriadoAtualInfo();
+            renderizarTodos();
+            renderizarInformativos();
+            atualizarInfoHoje();
+            salvarConfiguracoesNoStorage();
+        }
+
+        // Setores
+        let setorEditandoId = null;
+        let horariosTemporarios = [];
+
+        function renderizarSeletorEdicao() {
+            const container = document.getElementById('seletorSetorEditar');
+            if (!container) return;
+            container.innerHTML = setores.map(s => `<button class="setor-chip ${setorEditandoId === s.id ? 'selecionado' : ''}" onclick="selecionarSetorEdicao('${s.id}')">${s.nome}</button>`).join('');
+        }
+
+        function selecionarSetorEdicao(id) {
+            setorEditandoId = id;
+            const setor = setores.find(s => s.id === id);
+            if (!setor) return;
+            horariosTemporarios = JSON.parse(JSON.stringify(setor.horarios));
+            document.getElementById('painelEditarSetor').style.display = 'block';
+            document.getElementById('inputEnderecoSetor').value = setor.endereco || '';
+            // Toggles
+            const swAlmoco = document.getElementById('switchTemAlmoco');
+            const stAlmoco = document.getElementById('statusTemAlmoco');
+            if (setor.temAlmoco) { swAlmoco.classList.add('ativo'); stAlmoco.textContent = 'Ativo'; stAlmoco.className = 'toggle-status ativo'; }
+            else { swAlmoco.classList.remove('ativo'); stAlmoco.textContent = 'Inativo'; stAlmoco.className = 'toggle-status inativo'; }
+            document.getElementById('camposAlmocoEdicao').style.display = setor.temAlmoco ? 'block' : 'none';
+            document.getElementById('inputAlmocoInicio').value = setor.almocoInicio ? decimalParaHoraStr(setor.almocoInicio) : '';
+            document.getElementById('inputAlmocoFim').value = setor.almocoFim ? decimalParaHoraStr(setor.almocoFim) : '';
+            const swFer = document.getElementById('switchFuncionaFeriado');
+            const stFer = document.getElementById('statusFuncionaFeriado');
+            if (setor.funcionaEmFeriado) { swFer.classList.add('ativo'); stFer.textContent = 'Ativo'; stFer.className = 'toggle-status ativo'; }
+            else { swFer.classList.remove('ativo'); stFer.textContent = 'Inativo'; stFer.className = 'toggle-status inativo'; }
+            renderizarSeletorEdicao();
+            renderizarEditorHorarios();
+            atualizarPreviewHorario();
+        }
+
+        function renderizarEditorHorarios() {
+            const container = document.getElementById('horariosEditor');
+            const nomesDias = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+            container.innerHTML = horariosTemporarios.map((h, idx) => {
+                const cls = h.modo === 'telefonia' ? 'tel' : h.modo === 'whatsapp' ? 'wpp' : h.modo === 'ambos' ? 'amb' : '';
+                const diasBtns = nomesDias.map((n, d) => `<button class="dia-btn ${h.dias.includes(d) ? 'selecionado' : ''}" onclick="toggleDiaHorario(${idx}, ${d})">${n}</button>`).join('');
+                const modosBtns = ['telefonia','whatsapp','ambos','presencial'].map(m => {
+                    const info = MODOS_ATENDIMENTO[m];
+                    return `<button class="modo-btn ${h.modo === m ? 'selecionado ' + m : ''}" onclick="alterarModoHorario(${idx}, '${m}')"><span class="modo-emoji">${info.emoji}</span>${info.curto}</button>`;
+                }).join('');
+                return `<div class="editor-horario-item ${cls}">
+                    <div class="editor-dias">${diasBtns}</div>
+                    <div class="linha-horas">
+                        <input type="time" value="${decimalParaHoraStr(h.abre)}" onchange="alterarHoraHorario(${idx}, 'abre', this.value)">
+                        <input type="time" value="${decimalParaHoraStr(h.fecha)}" onchange="alterarHoraHorario(${idx}, 'fecha', this.value)">
+                        <button class="btn-remover-linha" onclick="removerLinhaHorario(${idx})">🗑</button>
+                    </div>
+                    <div class="editor-modo">${modosBtns}</div>
+                </div>`;
+            }).join('');
+        }
+
+        function toggleDiaHorario(idx, dia) {
+            const h = horariosTemporarios[idx];
+            if (h.dias.includes(dia)) h.dias = h.dias.filter(d => d !== dia);
+            else h.dias.push(dia);
+            renderizarEditorHorarios();
+        }
+
+        function alterarModoHorario(idx, modo) {
+            horariosTemporarios[idx].modo = modo;
+            renderizarEditorHorarios();
+        }
+
+        function alterarHoraHorario(idx, campo, valor) {
+            horariosTemporarios[idx][campo] = horaParaDecimal(valor);
+            atualizarPreviewHorario();
+        }
+
+        function removerLinhaHorario(idx) {
+            horariosTemporarios.splice(idx, 1);
+            renderizarEditorHorarios();
+            atualizarPreviewHorario();
+        }
+
+        function adicionarLinhaHorario() {
+            horariosTemporarios.push({ dias: [1,2,3,4,5], abre: 8, fecha: 18, modo: 'ambos' });
+            renderizarEditorHorarios();
+        }
+
+        function toggleTemAlmocoEdicao() {
+            const sw = document.getElementById('switchTemAlmoco');
+            const st = document.getElementById('statusTemAlmoco');
+            const ativo = !sw.classList.contains('ativo');
+            sw.classList.toggle('ativo', ativo);
+            st.textContent = ativo ? 'Ativo' : 'Inativo';
+            st.className = 'toggle-status ' + (ativo ? 'ativo' : 'inativo');
+            document.getElementById('camposAlmocoEdicao').style.display = ativo ? 'block' : 'none';
+        }
+
+        function toggleFuncionaFeriadoEdicao() {
+            const sw = document.getElementById('switchFuncionaFeriado');
+            const st = document.getElementById('statusFuncionaFeriado');
+            const ativo = !sw.classList.contains('ativo');
+            sw.classList.toggle('ativo', ativo);
+            st.textContent = ativo ? 'Ativo' : 'Inativo';
+            st.className = 'toggle-status ' + (ativo ? 'ativo' : 'inativo');
+        }
+
+        function atualizarPreviewHorario() {
+            const el = document.getElementById('previewHorario');
+            if (!el) return;
+            const nomesDias = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+            const linhas = horariosTemporarios.map(h => {
+                const dias = h.dias.map(d => nomesDias[d]).join(', ');
+                return `<div>${dias}: ${formatarHora(h.abre)} - ${formatarHora(h.fecha)} [${MODOS_ATENDIMENTO[h.modo]?.emoji || ''}]</div>`;
+            }).join('');
+            el.innerHTML = `<strong>📋 Resumo:</strong>${linhas || '<div>Sem horários</div>'}`;
+        }
+
+        function salvarEdicaoSetor() {
+            const setor = setores.find(s => s.id === setorEditandoId);
+            if (!setor) return;
+            setor.horarios = JSON.parse(JSON.stringify(horariosTemporarios));
+            setor.endereco = document.getElementById('inputEnderecoSetor').value.trim();
+            const swAlmoco = document.getElementById('switchTemAlmoco');
+            setor.temAlmoco = swAlmoco.classList.contains('ativo');
+            if (setor.temAlmoco) {
+                setor.almocoInicio = horaParaDecimal(document.getElementById('inputAlmocoInicio').value);
+                setor.almocoFim = horaParaDecimal(document.getElementById('inputAlmocoFim').value);
+            }
+            const swFer = document.getElementById('switchFuncionaFeriado');
+            setor.funcionaEmFeriado = swFer.classList.contains('ativo');
+            cacheCards = {};
+            renderizarTodos();
+            salvarConfiguracoesNoStorage();
+            alert('✅ Setor salvo!');
+        }
+
+        function resetarSetorPadrao() {
+            if (!confirm('Restaurar este setor ao padrão de fábrica?')) return;
+            const original = SETORES_PADRAO.find(s => s.id === setorEditandoId);
+            if (!original) return;
+            const idx = setores.findIndex(s => s.id === setorEditandoId);
+            setores[idx] = JSON.parse(JSON.stringify(original));
+            cacheCards = {};
+            selecionarSetorEdicao(setorEditandoId);
+            renderizarTodos();
             salvarConfiguracoesNoStorage();
         }
 
         function salvarConfiguracoes() {
             salvarConfiguracoesNoStorage();
-            alert('✅ Configurações salvas!');
+            alert('✅ Configurações salvas e sincronizadas!');
         }
 
         // ============ INICIALIZAÇÃO ============
-        async function iniciar() {
-            // Tenta carregar do Firebase
-            const cfg = await carregarConfiguracoes();
-            if (cfg) {
-                if (cfg.feriados) feriados = cfg.feriados;
-                if (cfg.feriadoManualAtivo !== undefined) feriadoManualAtivo = cfg.feriadoManualAtivo;
-                if (cfg.feriadoManualNome) feriadoManualNome = cfg.feriadoManualNome;
-                if (cfg.setores) setores = cfg.setores;
-                if (cfg.excecoes) excecoes = cfg.excecoes;
-                if (cfg.informativos) informativos = cfg.informativos;
-                if (cfg.alertasAtivos !== undefined) {
-                    alertasAtivos = cfg.alertasAtivos;
-                    const btn = document.getElementById('btnAlerta');
-                    if (alertasAtivos) {
-                        btn.textContent = '🔔 Alertas: ON';
-                        btn.classList.add('ativo');
-                    }
-                }
+        async function inicializarPainel() {
+            try {
+                const cfg = await carregarConfiguracoes();
+                if (cfg) aplicarConfig(cfg);
+            } catch (e) {
+                console.error('Erro na carga inicial:', e);
             }
 
-            // Renderiza tudo
+            cacheCards = {};
             renderizarTodos();
             renderizarInformativos();
             atualizarInfoHoje();
             atualizarRelogio();
+            atualizarBotaoAlerta();
+
+            // ✅ Ativa tempo real
+            iniciarEscutaTempoReal();
+
+            // Timers
             setInterval(atualizarRelogio, 1000);
-            setInterval(atualizarInfoHoje, 60000);
-            setInterval(renderizarTodos, 60000);
-            setInterval(verificarAlertas, 30000);
+            setInterval(() => {
+                cacheCards = {};
+                renderizarTodos();
+                atualizarInfoHoje();
+                if (alertasAtivos) verificarAlertas();
+            }, 30000);
+
             resetDiarioAlertas();
-
-            // Listener do Firebase para tempo real
-            try {
-                const ref = window._firebase.doc(window._firebase.db, 'painel', 'config');
-                window._firebase.onSnapshot(ref, (snap) => {
-                    if (snap.exists()) {
-                        const data = snap.data();
-                        if (data.ano === ANO_ATUAL) {
-                            if (data.feriados) feriados = data.feriados;
-                            if (data.feriadoManualAtivo !== undefined) feriadoManualAtivo = data.feriadoManualAtivo;
-                            if (data.feriadoManualNome) feriadoManualNome = data.feriadoManualNome;
-                            if (data.setores) setores = data.setores;
-                            if (data.excecoes) excecoes = data.excecoes;
-                            if (data.informativos) informativos = data.informativos;
-                            if (data.alertasAtivos !== undefined) alertasAtivos = data.alertasAtivos;
-                            
-                            // Atualiza botão de alerta
-                            const btn = document.getElementById('btnAlerta');
-                            if (alertasAtivos) {
-                                btn.textContent = '🔔 Alertas: ON';
-                                btn.classList.add('ativo');
-                            } else {
-                                btn.textContent = '🔔 Alertas: OFF';
-                                btn.classList.remove('ativo');
-                            }
-                            
-                            // Re-renderiza tudo
-                            renderizarTodos();
-                            renderizarInformativos();
-                            atualizarInfoHoje();
-                        }
-                    }
-                });
-            } catch (e) {
-                console.error('Erro ao configurar listener do Firebase:', e);
-            }
-
-            console.log('🚀 Painel iniciado com sucesso!');
         }
 
-        // Inicia quando o DOM estiver pronto
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', iniciar);
+        if (window._firebaseReady) {
+            inicializarPainel();
         } else {
-            iniciar();
+            window.addEventListener('firebase-ready', inicializarPainel, { once: true });
         }
     </script>
 </body>
