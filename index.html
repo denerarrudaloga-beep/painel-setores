@@ -7,7 +7,7 @@
 
     <script type="module">
       import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-      import { getFirestore, doc, onSnapshot, setDoc, getDoc } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+      import { getFirestore, doc, onSnapshot, setDoc, getDoc, enableIndexedDbPersistence } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
       const firebaseConfig = {
         apiKey: "AIzaSyDqClU03S_H_ALZaKDI5AtXS8OJHiukLz4",
@@ -21,6 +21,17 @@
 
       const app = initializeApp(firebaseConfig);
       const db = getFirestore(app);
+
+      // Força a conexão a buscar sempre do servidor e não do cache local antigo
+      try {
+        enableIndexedDbPersistence(db).catch((err) => {
+            if (err.code == 'failed-precondition') {
+                console.warn("Persistência falhou: múltiplas abas abertas.");
+            } else if (err.code == 'unimplemented') {
+                console.warn("Navegador não suporta persistência.");
+            }
+        });
+      } catch(e) {}
 
       window._firebase = { db, doc, onSnapshot, setDoc, getDoc };
       window._firebaseReady = true;
@@ -913,7 +924,7 @@
         let setores = JSON.parse(JSON.stringify(SETORES_PADRAO));
         let cacheCards = {};
 
-        // ✅ CORRIGIDO: flag para evitar sobrescrita durante salvamento
+        // ✅ VARIÁVEIS DE CONTROLE DO FIREBASE
         let salvandoLocalmente = false;
         let escutaIniciada = false;
         let primeiraSincronizacao = false;
@@ -929,7 +940,8 @@
                 excecoes: excecoes,
                 alertasAtivos: alertasAtivos,
                 informativos: informativos,
-                versao: 5
+                versao: 6,
+                atualizadoEm: Date.now()
             };
         }
 
@@ -937,36 +949,29 @@
             try {
                 salvandoLocalmente = true;
                 const ref = window._firebase.doc(window._firebase.db, 'painel', 'config');
-                await window._firebase.setDoc(ref, montarConfigAtual());
-                console.log('💾 Salvo no Firestore');
+                const payload = montarConfigAtual();
+                console.log('💾 Enviando para Firestore. Informativos:', payload.informativos.length);
+                await window._firebase.setDoc(ref, payload);
+                console.log('✅ Salvo com sucesso no Firestore.');
             } catch (e) {
-                console.error('Erro ao salvar no Firestore:', e);
+                console.error('❌ Erro ao salvar no Firestore:', e);
             } finally {
-                // Libera após o onSnapshot propagar
                 setTimeout(() => { salvandoLocalmente = false; }, 1500);
             }
         }
 
-        // ✅ CORRIGIDO: aplica config preservando dados locais se o snapshot vier vazio
+        // ✅ APLICA EXATAMENTE O QUE VEM DO FIREBASE
         function aplicarConfig(cfg) {
-            if (cfg.feriados) feriados = cfg.feriados;
-            feriadoManualAtivo = cfg.feriadoManualAtivo || false;
+            if (Array.isArray(cfg.feriados)) feriados = cfg.feriados;
+            feriadoManualAtivo = cfg.feriadoManualAtivo === true;
             feriadoManualNome  = cfg.feriadoManualNome || '';
-            if (cfg.setores) setores = cfg.setores;
-
-            // Proteção: só substitui por array vazio se realmente não houver nada local
-            const novosExcecoes = cfg.excecoes || [];
-            if (novosExcecoes.length > 0 || excecoes.length === 0) {
-                excecoes = novosExcecoes;
-            }
-            const novosInf = cfg.informativos || [];
-            if (novosInf.length > 0 || informativos.length === 0) {
-                informativos = novosInf;
-            }
-            alertasAtivos = cfg.alertasAtivos || false;
+            if (Array.isArray(cfg.setores) && cfg.setores.length > 0) setores = cfg.setores;
+            excecoes     = Array.isArray(cfg.excecoes) ? cfg.excecoes : [];
+            informativos = Array.isArray(cfg.informativos) ? cfg.informativos : [];
+            alertasAtivos = cfg.alertasAtivos === true;
         }
 
-        // ✅ CORRIGIDO: fonte única de verdade via onSnapshot
+        // ✅ ESCUTA EM TEMPO REAL COM LOGS DE DIAGNÓSTICO
         function iniciarSincronizacao() {
             if (escutaIniciada) return;
             escutaIniciada = true;
@@ -975,7 +980,7 @@
 
             window._firebase.onSnapshot(ref, (snap) => {
                 if (!snap.exists()) {
-                    console.log('📄 Documento não existe ainda — criando com padrão');
+                    console.log('📄 Documento não existe ainda. Criando com padrão...');
                     if (!primeiraSincronizacao) {
                         primeiraSincronizacao = true;
                         salvarConfiguracoesNoStorage();
@@ -984,10 +989,15 @@
                 }
 
                 const cfg = snap.data();
-                if (cfg.ano !== ANO_ATUAL) return;
+                if (cfg.ano !== ANO_ATUAL) {
+                    console.warn('⚠️ Config salva é de outro ano:', cfg.ano);
+                    return;
+                }
+
+                console.log('📥 Snapshot recebido. Info:', (cfg.informativos || []).length, '| Do Cache?', snap.metadata.fromCache);
 
                 if (salvandoLocalmente) {
-                    console.log('⏸️ onSnapshot ignorado (salvamento local em andamento)');
+                    console.log('⏸️ Ignorando snapshot (salvamento local em andamento).');
                     return;
                 }
 
@@ -1002,13 +1012,9 @@
                 if (typeof atualizarToggleFeriado === 'function') atualizarToggleFeriado();
                 if (typeof atualizarFeriadoAtualInfo === 'function') atualizarFeriadoAtualInfo();
 
-                console.log('🔄 Sincronizado:', {
-                    informativos: informativos.length,
-                    setores: setores.length,
-                    excecoes: excecoes.length
-                });
+                console.log('🔄 Sincronizado com sucesso. Total de informativos:', informativos.length);
             }, (err) => {
-                console.error('Erro no onSnapshot:', err);
+                console.error('❌ Erro no onSnapshot:', err);
             });
         }
 
@@ -1047,11 +1053,22 @@
             return excecoes.find(e => e.setorId === setorId && e.data === dataParaStr(agora));
         }
 
+        // ✅ BLINDADO CONTRA FALHAS DE DATA
         function infoEstaAtivo(info) {
             if (!info) return false;
-            const hoje = new Date(); hoje.setHours(0, 0, 0, 0);
-            if (info.dataInicio) { const ini = new Date(info.dataInicio + 'T00:00:00'); if (hoje < ini) return false; }
-            if (info.dataFim) { const fim = new Date(info.dataFim + 'T23:59:59'); if (hoje > fim) return false; }
+            if (!info.texto || info.texto.trim() === '') return false;
+
+            const hoje = new Date(); 
+            hoje.setHours(0, 0, 0, 0);
+
+            if (info.dataInicio && info.dataInicio.trim() !== '') {
+                const ini = new Date(info.dataInicio + 'T00:00:00');
+                if (!isNaN(ini.getTime()) && hoje < ini) return false;
+            }
+            if (info.dataFim && info.dataFim.trim() !== '') {
+                const fim = new Date(info.dataFim + 'T23:59:59');
+                if (!isNaN(fim.getTime()) && hoje > fim) return false;
+            }
             return true;
         }
 
@@ -1926,24 +1943,36 @@
             }).join('');
         }
 
+        // ✅ FUNÇÃO DE ADICIONAR INFORMATIVO COM LOG
         function adicionarInformativo() {
             const texto = document.getElementById('inputTextoInformativo').value.trim();
             if (!texto) { alert('Digite o texto do informativo!'); return; }
+            
+            let dataIni = document.getElementById('inputInfoDataInicio').value;
+            let dataFim = document.getElementById('infoDataFim').value;
+            
             const novo = {
-                emoji: emojiSelecionado,
+                emoji: emojiSelecionado || '📢',
                 texto: texto,
-                tipo: tipoInformativoSelecionado,
-                dataInicio: document.getElementById('inputInfoDataInicio').value || '',
-                dataFim: document.getElementById('infoDataFim').value || ''
+                tipo: tipoInformativoSelecionado || 'ticker',
+                dataInicio: dataIni ? dataIni : "",
+                dataFim: dataFim ? dataFim : ""
             };
+            
+            console.log('➕ Adicionando informativo. Total antes:', informativos.length);
             informativos.push(novo);
+            
             document.getElementById('inputTextoInformativo').value = '';
             document.getElementById('inputInfoDataInicio').value = '';
             document.getElementById('infoDataFim').value = '';
+            
             atualizarListaInformativos();
             renderizarInformativos();
+            
+            console.log('💾 Forçando salvamento. Total agora:', informativos.length);
             salvarConfiguracoesNoStorage();
-            alert('✅ Informativo adicionado!');
+            
+            alert('✅ Informativo adicionado e salvo!');
         }
 
         function removerInformativo(index) {
@@ -2195,7 +2224,7 @@
             atualizarRelogio();
             atualizarBotaoAlerta();
 
-            // ✅ CORRIGIDO: fonte única de verdade via onSnapshot
+            // ✅ Chama a sincronização com o Firebase
             iniciarSincronizacao();
 
             setInterval(atualizarRelogio, 1000);
