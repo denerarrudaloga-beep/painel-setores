@@ -24,7 +24,6 @@
 
       window._firebase = { db, doc, onSnapshot, setDoc, getDoc };
       window._firebaseReady = true;
-      // ✅ NOVO: avisa o script principal que o Firebase está pronto
       window.dispatchEvent(new Event('firebase-ready'));
       console.log('🔥 Firebase inicializado');
     </script>
@@ -914,19 +913,12 @@
         let setores = JSON.parse(JSON.stringify(SETORES_PADRAO));
         let cacheCards = {};
 
-        // ============ FIREBASE ============
-        async function carregarConfiguracoes() {
-            try {
-                const ref = window._firebase.doc(window._firebase.db, 'painel', 'config');
-                const snap = await window._firebase.getDoc(ref);
-                if (snap.exists()) {
-                    const cfg = snap.data();
-                    if (cfg.ano === ANO_ATUAL) return cfg;
-                }
-            } catch (e) { console.error('Erro ao carregar do Firestore:', e); }
-            return null;
-        }
+        // ✅ CORRIGIDO: flag para evitar sobrescrita durante salvamento
+        let salvandoLocalmente = false;
+        let escutaIniciada = false;
+        let primeiraSincronizacao = false;
 
+        // ============ FIREBASE ============
         function montarConfigAtual() {
             return {
                 ano: ANO_ATUAL,
@@ -943,48 +935,74 @@
 
         async function salvarConfiguracoesNoStorage() {
             try {
+                salvandoLocalmente = true;
                 const ref = window._firebase.doc(window._firebase.db, 'painel', 'config');
                 await window._firebase.setDoc(ref, montarConfigAtual());
-                console.log('💾 Configurações salvas no Firestore');
-            } catch (e) { console.error('Erro ao salvar no Firestore:', e); }
+                console.log('💾 Salvo no Firestore');
+            } catch (e) {
+                console.error('Erro ao salvar no Firestore:', e);
+            } finally {
+                // Libera após o onSnapshot propagar
+                setTimeout(() => { salvandoLocalmente = false; }, 1500);
+            }
         }
 
-        // ✅ NOVO: escuta em tempo real
-        let escutaTempoRealAtiva = false;
-
+        // ✅ CORRIGIDO: aplica config preservando dados locais se o snapshot vier vazio
         function aplicarConfig(cfg) {
-            feriados           = cfg.feriados || feriados;
+            if (cfg.feriados) feriados = cfg.feriados;
             feriadoManualAtivo = cfg.feriadoManualAtivo || false;
             feriadoManualNome  = cfg.feriadoManualNome || '';
-            setores            = cfg.setores || setores;
-            excecoes           = cfg.excecoes || [];
-            informativos       = cfg.informativos || [];
-            alertasAtivos      = cfg.alertasAtivos || false;
+            if (cfg.setores) setores = cfg.setores;
+
+            // Proteção: só substitui por array vazio se realmente não houver nada local
+            const novosExcecoes = cfg.excecoes || [];
+            if (novosExcecoes.length > 0 || excecoes.length === 0) {
+                excecoes = novosExcecoes;
+            }
+            const novosInf = cfg.informativos || [];
+            if (novosInf.length > 0 || informativos.length === 0) {
+                informativos = novosInf;
+            }
+            alertasAtivos = cfg.alertasAtivos || false;
         }
 
-        function iniciarEscutaTempoReal() {
-            if (escutaTempoRealAtiva) return;
-            escutaTempoRealAtiva = true;
+        // ✅ CORRIGIDO: fonte única de verdade via onSnapshot
+        function iniciarSincronizacao() {
+            if (escutaIniciada) return;
+            escutaIniciada = true;
 
             const ref = window._firebase.doc(window._firebase.db, 'painel', 'config');
 
             window._firebase.onSnapshot(ref, (snap) => {
-                if (!snap.exists()) return;
+                if (!snap.exists()) {
+                    console.log('📄 Documento não existe ainda — criando com padrão');
+                    if (!primeiraSincronizacao) {
+                        primeiraSincronizacao = true;
+                        salvarConfiguracoesNoStorage();
+                    }
+                    return;
+                }
+
                 const cfg = snap.data();
                 if (cfg.ano !== ANO_ATUAL) return;
 
-                aplicarConfig(cfg);
+                if (salvandoLocalmente) {
+                    console.log('⏸️ onSnapshot ignorado (salvamento local em andamento)');
+                    return;
+                }
 
-                // Força redesenho
+                aplicarConfig(cfg);
+                primeiraSincronizacao = true;
+
                 cacheCards = {};
                 renderizarTodos();
                 renderizarInformativos();
                 atualizarInfoHoje();
+                atualizarBotaoAlerta();
                 if (typeof atualizarToggleFeriado === 'function') atualizarToggleFeriado();
                 if (typeof atualizarFeriadoAtualInfo === 'function') atualizarFeriadoAtualInfo();
-                if (typeof atualizarBotaoAlerta === 'function') atualizarBotaoAlerta();
 
-                console.log('🔄 Sincronizado em tempo real:', {
+                console.log('🔄 Sincronizado:', {
                     informativos: informativos.length,
                     setores: setores.length,
                     excecoes: excecoes.length
@@ -1692,6 +1710,7 @@
 
         function atualizarBotaoAlerta() {
             const btn = document.getElementById('btnAlerta');
+            if (!btn) return;
             if (alertasAtivos) {
                 btn.textContent = '🔔 Alertas: ON';
                 btn.classList.add('ativo');
@@ -1891,12 +1910,6 @@
             btn.classList.add('selecionado');
         }
 
-        // ============================================================
-        // ⚠️ A PARTIR DAQUI O ARQUIVO ORIGINAL FOI CORTADO
-        // As funções abaixo são as que faltavam (reconstruídas a partir
-        // do contexto). Se você tinha versões diferentes, mescle.
-        // ============================================================
-
         function atualizarListaInformativos() {
             const container = document.getElementById('listaInformativos');
             if (informativos.length === 0) { container.innerHTML = '<p style="color:#666;">Nenhum informativo cadastrado.</p>'; return; }
@@ -1942,7 +1955,6 @@
             }
         }
 
-        // Feriados
         function adicionarFeriado() {
             const dataInput = document.getElementById('inputDataFeriado');
             const nomeInput = document.getElementById('inputNomeFeriado');
@@ -2026,7 +2038,6 @@
             salvarConfiguracoesNoStorage();
         }
 
-        // Setores
         let setorEditandoId = null;
         let horariosTemporarios = [];
 
@@ -2043,7 +2054,6 @@
             horariosTemporarios = JSON.parse(JSON.stringify(setor.horarios));
             document.getElementById('painelEditarSetor').style.display = 'block';
             document.getElementById('inputEnderecoSetor').value = setor.endereco || '';
-            // Toggles
             const swAlmoco = document.getElementById('switchTemAlmoco');
             const stAlmoco = document.getElementById('statusTemAlmoco');
             if (setor.temAlmoco) { swAlmoco.classList.add('ativo'); stAlmoco.textContent = 'Ativo'; stAlmoco.className = 'toggle-status ativo'; }
@@ -2177,14 +2187,7 @@
         }
 
         // ============ INICIALIZAÇÃO ============
-        async function inicializarPainel() {
-            try {
-                const cfg = await carregarConfiguracoes();
-                if (cfg) aplicarConfig(cfg);
-            } catch (e) {
-                console.error('Erro na carga inicial:', e);
-            }
-
+        function inicializarPainel() {
             cacheCards = {};
             renderizarTodos();
             renderizarInformativos();
@@ -2192,10 +2195,9 @@
             atualizarRelogio();
             atualizarBotaoAlerta();
 
-            // ✅ Ativa tempo real
-            iniciarEscutaTempoReal();
+            // ✅ CORRIGIDO: fonte única de verdade via onSnapshot
+            iniciarSincronizacao();
 
-            // Timers
             setInterval(atualizarRelogio, 1000);
             setInterval(() => {
                 cacheCards = {};
